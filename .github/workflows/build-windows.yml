@@ -1,0 +1,165 @@
+name: Build Windows Desktop
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Windows desktop installer (Pickup)
+    runs-on: windows-2022
+    timeout-minutes: 75
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.29.3'
+          channel: stable
+          cache: true
+
+      - name: Flutter version
+        run: flutter --version
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      # ويندوز: تعطيل قنوات EventChannel في firebase_auth (انهيار أصلي عند بدء التطبيق)
+      - name: Disable firebase_auth Windows EventChannels
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:GITHUB_WORKSPACE\.github\scripts\patch_auth_eventchannels.ps1"
+
+      - name: Check mirror token
+        shell: pwsh
+        env:
+          PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+        run: |
+          if ($env:PUBLIC_REPO_TOKEN) { "HAS_MIRROR=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
+          else { "HAS_MIRROR=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
+
+      - name: Analyze (non-blocking)
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos
+
+      - name: Set up MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Patch Firebase SDK Snappy for non-AVX/BMI2 CPUs
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\patch_firebase_windows.ps1"
+
+      - name: Build Windows release
+        run: flutter build windows --release
+
+      - name: Patch Windows GLES2 blit fallback for older GPUs
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\scripts\patch_windows_gles2_blit.ps1"
+
+      - name: Stage app files
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "build\windows" -Recurse -Filter "CHIZENPickup.exe" |
+            Where-Object { $_.FullName -like "*\Release\*" } |
+            Select-Object -First 1
+          if (-not $exe) { throw "CHIZENPickup.exe not found in build output" }
+          $releaseDir = $exe.Directory.FullName
+          Write-Host "Release dir: $releaseDir"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Get-ChildItem -Path $releaseDir -Force | Copy-Item -Destination dist -Recurse -Force
+          Get-ChildItem dist
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc "installer\chizen-pickup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          $setup = "installer-output\CHIZEN-Pickup-Setup-1.0.0.exe"
+          if (-not (Test-Path $setup)) { throw "Installer not found: $setup" }
+          Compress-Archive -Path "dist\*" -DestinationPath "installer-output\CHIZEN-Pickup-1.0.0-windows-portable.zip" -Force
+          Get-ChildItem installer-output
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chizen-pickup-windows-1.0.0
+          path: |
+            installer-output/CHIZEN-Pickup-Setup-1.0.0.exe
+            installer-output/CHIZEN-Pickup-1.0.0-windows-portable.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release (Windows)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-pickup-windows
+          name: CHIZEN Pickup 1.0.0 — Windows Desktop
+          make_latest: false
+          fail_on_unmatched_files: true
+          body: |
+            نسخة CHIZEN Pickup 1.0.0 لسطح المكتب (Windows 64-bit) — تطبيق صاحب نقطة الاستلام المستقل.
+
+            - `CHIZEN-Pickup-Setup-1.0.0.exe` — مثبّت ويندوز (اختصارات سطح المكتب وقائمة ابدأ)
+            - `CHIZEN-Pickup-1.0.0-windows-portable.zip` — نسخة محمولة بدون تثبيت
+
+            ملاحظات:
+            - المثبّت غير موقّع رقمياً؛ قد يظهر تحذير SmartScreen — اختر «مزيد من المعلومات» ثم «تشغيل على أي حال».
+            - يعمل على نفس قاعدة بيانات CHIZEN (Firestore `cheezan-app`) — بنفس مخطط وقواعد التطبيق القائمة، دون أي تعديل.
+            - يشمل: إدخال رمز التسليم المكوّن من 6 أرقام، عرض بيانات العميل ورقم الطلب والمنتجات وعددها، حالة الدفع (مدفوع مسبقاً / دفع عند الاستلام)، وإظهار المبلغ فقط عند الدفع عند الاستلام.
+            - تأكيد التسليم (مع تسجيل تحصيل COD إن وُجد) أو رفض/إرجاع الطلب ليستلمه المندوب من النقطة، مع منع إعادة استخدام الرمز.
+            - سجل محلي لآخر 200 عملية على الجهاز مع ملخص يومي (تسليمات / مرتجعات / إجمالي COD المحصّل).
+            - واجهة عربية RTL بهوية CHIZEN — شريط تنقل جانبي على الشاشات العريضة وشريط سفلي على الضيقة.
+            - للتحقق من النسخة: يظهر في شاشة «حول» سطر «2026-12-22 / pickup-1.0.0»، كما تُكتب سجلات التشخيص في `%LOCALAPPDATA%\CHIZENPickup\diag.log`.
+            - لا يتضمن صلاحيات المحاسب أو المندوب أو الإدارة؛ ولا يعرض أي مبالغ للطلبات المدفوعة مسبقاً.
+          files: |
+            installer-output/CHIZEN-Pickup-Setup-1.0.0.exe
+            installer-output/CHIZEN-Pickup-1.0.0-windows-portable.zip
+
+      - name: Mirror Windows files to public downloads repo
+        if: env.HAS_MIRROR == '1'
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: hzgmi/chizen-downloads
+          token: ${{ secrets.PUBLIC_REPO_TOKEN }}
+          tag_name: v1.0.0-pickup-windows
+          name: CHIZEN Pickup 1.0.0 — Windows Desktop
+          make_latest: false
+          fail_on_unmatched_files: true
+          body: |
+            نسخة CHIZEN Pickup 1.0.0 لسطح المكتب (Windows 64-bit) — تطبيق صاحب نقطة الاستلام المستقل.
+
+            - `CHIZEN-Pickup-Setup-1.0.0.exe` — مثبّت ويندوز (اختصارات سطح المكتب وقائمة ابدأ)
+            - `CHIZEN-Pickup-1.0.0-windows-portable.zip` — نسخة محمولة بدون تثبيت
+
+            ملاحظات:
+            - المثبّت غير موقّع رقمياً؛ قد يظهر تحذير SmartScreen — اختر «مزيد من المعلومات» ثم «تشغيل على أي حال».
+            - يعمل على نفس قاعدة بيانات CHIZEN (Firestore `cheezan-app`) — بنفس مخطط وقواعد التطبيق القائمة، دون أي تعديل.
+            - يشمل: إدخال رمز التسليم المكوّن من 6 أرقام، عرض بيانات العميل ورقم الطلب والمنتجات وعددها، حالة الدفع (مدفوع مسبقاً / دفع عند الاستلام)، وإظهار المبلغ فقط عند الدفع عند الاستلام.
+            - تأكيد التسليم (مع تسجيل تحصيل COD إن وُجد) أو رفض/إرجاع الطلب ليستلمه المندوب من النقطة، مع منع إعادة استخدام الرمز.
+            - سجل محلي لآخر 200 عملية على الجهاز مع ملخص يومي (تسليمات / مرتجعات / إجمالي COD المحصّل).
+            - واجهة عربية RTL بهوية CHIZEN — شريط تنقل جانبي على الشاشات العريضة وشريط سفلي على الضيقة.
+            - للتحقق من النسخة: يظهر في شاشة «حول» سطر «2026-12-22 / pickup-1.0.0»، كما تُكتب سجلات التشخيص في `%LOCALAPPDATA%\CHIZENPickup\diag.log`.
+            - لا يتضمن صلاحيات المحاسب أو المندوب أو الإدارة؛ ولا يعرض أي مبالغ للطلبات المدفوعة مسبقاً.
+          files: |
+            installer-output/CHIZEN-Pickup-Setup-1.0.0.exe
+            installer-output/CHIZEN-Pickup-1.0.0-windows-portable.zip
